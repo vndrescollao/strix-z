@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -491,3 +492,106 @@ def test_recomputed_budget_flags(
     expected: tuple[bool, bool],
 ) -> None:
     assert recomputed_budget_flags(cost, max_budget, interactive=interactive) == expected
+
+
+# --- strix-z: wall-clock limit (--max-minutes) ----------------------------------
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _time_hooks(minutes: float, clock: _Clock, **kw: Any) -> ReportUsageHooks:
+    return ReportUsageHooks(model="test-model", max_minutes=minutes, clock=clock, **kw)
+
+
+@pytest.mark.asyncio
+async def test_time_limit_stops_the_scan_like_the_budget() -> None:
+    clock = _Clock()
+    hooks = _time_hooks(10, clock)
+    state = _make_report_state(0.0)
+    with patch("strix.core.hooks.get_global_report_state", return_value=state):
+        clock.now += 9 * 60
+        await hooks.on_llm_end(_make_context(), MagicMock(), MagicMock())
+        clock.now += 60
+        with pytest.raises(BudgetExceededError, match="Time limit of 10 minutes"):
+            await hooks.on_llm_end(_make_context(), MagicMock(), MagicMock())
+
+
+@pytest.mark.asyncio
+async def test_time_limit_applies_even_without_report_state() -> None:
+    clock = _Clock()
+    hooks = _time_hooks(1, clock)
+    clock.now += 61
+    with (
+        patch("strix.core.hooks.get_global_report_state", return_value=None),
+        pytest.raises(BudgetExceededError),
+    ):
+        await hooks.on_llm_end(_make_context(), MagicMock(), MagicMock())
+
+
+@pytest.mark.asyncio
+async def test_subagent_stops_at_time_reserve_root_keeps_going() -> None:
+    clock = _Clock()
+    hooks = _time_hooks(10, clock)
+    state = _make_report_state(0.0)
+    clock.now += 9.2 * 60
+    with patch("strix.core.hooks.get_global_report_state", return_value=state):
+        with pytest.raises(SubagentBudgetReservedError, match="time reserve"):
+            await hooks.on_llm_end(_make_context(parent_id="root"), MagicMock(), MagicMock())
+        await hooks.on_llm_end(_make_context(), MagicMock(), MagicMock())
+
+
+@pytest.mark.asyncio
+async def test_time_warnings_escalate_and_tell_minutes_left() -> None:
+    clock = _Clock()
+    hooks = _time_hooks(20, clock)
+    items: list[Any] = []
+    with patch("strix.core.hooks.get_global_report_state", return_value=None):
+        clock.now += 10 * 60
+        await hooks.on_llm_start(_make_warn_context(requests=1), MagicMock(), None, items)
+        assert items == []
+        clock.now += 4.5 * 60
+        await hooks.on_llm_start(_make_warn_context(requests=2), MagicMock(), None, items)
+        assert "[NOTICE] Scan time limit" in items[-1]["content"]
+        assert "minute(s) left" in items[-1]["content"]
+        clock.now += 5 * 60
+        await hooks.on_llm_start(_make_warn_context(requests=3), MagicMock(), None, items)
+        assert "[CRITICAL]" in items[-1]["content"]
+        assert "finish_scan" in items[-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_no_time_limit_for_interactive_or_pause_policy() -> None:
+    clock = _Clock()
+    state = _make_report_state(0.0)
+    for kw in ({"interactive": True}, {"budget_policy": "pause"}):
+        hooks = _time_hooks(1, clock, **kw)
+        clock.now += 3600
+        items: list[Any] = []
+        with patch("strix.core.hooks.get_global_report_state", return_value=state):
+            await hooks.on_llm_end(_make_context(), MagicMock(), MagicMock())
+            await hooks.on_llm_start(_make_warn_context(requests=1), MagicMock(), None, items)
+        assert not any("time limit" in str(i).lower() for i in items)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("inf"), float("nan")])
+def test_non_positive_max_minutes_rejected(bad: float) -> None:
+    with pytest.raises(ValueError):
+        ReportUsageHooks(model="test-model", max_minutes=bad)
+
+
+def test_cli_accepts_max_minutes() -> None:
+    argv = ["strix", "-n", "--target", ".", "--max-minutes", "30"]
+    from strix.interface import cli_args  # noqa: PLC0415 - heavy CLI import, only here
+
+    with patch.object(sys, "argv", argv):
+        try:
+            args = cli_args.parse_arguments()
+        except SystemExit:  # target validation may exit in a bare test env
+            pytest.skip("parse_arguments validates targets beyond the parser")
+    assert args.max_minutes == 30.0

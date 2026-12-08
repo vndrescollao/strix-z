@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from typing import TYPE_CHECKING, Any
 
 from agents.lifecycle import RunHooks
@@ -13,6 +14,8 @@ from strix.report.state import get_global_report_state
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from agents import RunContextWrapper
     from agents.agent import Agent
     from agents.items import ModelResponse, TResponseInputItem
@@ -48,6 +51,12 @@ _TURN_WARN_BANDS: tuple[float, ...] = (0.70, 0.85, 0.95)
 _ROOT_BUDGET_WARN_BANDS: tuple[float, ...] = (0.70, 0.85, 0.95)
 _SUBAGENT_BUDGET_WARN_BANDS: tuple[float, ...] = (0.75, 0.80, 0.85)
 _SUBAGENT_BUDGET_RESERVE = 0.90
+# Wall-clock limit (strix-z): same graduated warnings as the cost budget, and the
+# same stop. Reaching it raises BudgetExceededError, so the scan ends cleanly with
+# exit_reason "budget_exceeded" and every confirmed finding already filed.
+_ROOT_TIME_WARN_BANDS: tuple[float, ...] = (0.70, 0.85, 0.95)
+_SUBAGENT_TIME_WARN_BANDS: tuple[float, ...] = (0.75, 0.80, 0.85)
+_SUBAGENT_TIME_RESERVE = 0.90
 
 
 class BudgetExceededError(RuntimeError):
@@ -68,6 +77,11 @@ class BudgetPausedError(RuntimeError):
     def __init__(self, message: str, *, resume_epoch: int = 0) -> None:
         super().__init__(message)
         self.resume_epoch = resume_epoch
+
+
+def _validate_minutes(max_minutes: float | None) -> None:
+    if max_minutes is not None and (not math.isfinite(max_minutes) or max_minutes <= 0):
+        raise ValueError("max_minutes must be a finite number greater than 0")
 
 
 def _validate_budget(max_budget_usd: float | None) -> None:
@@ -157,8 +171,11 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         max_turns: int | None = None,
         interactive: bool = False,
         budget_policy: BudgetPolicy = "stop",
+        max_minutes: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         _validate_budget(max_budget_usd)
+        _validate_minutes(max_minutes)
         if max_turns is not None and max_turns <= 0:
             raise ValueError("max_turns must be a positive integer")
         if budget_policy not in ("stop", "pause"):
@@ -169,6 +186,9 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         self._max_turns = max_turns
         self._interactive = interactive
         self._budget_policy: BudgetPolicy = budget_policy
+        self._max_minutes = max_minutes
+        self._clock = clock
+        self._started_at = clock()
 
     @property
     def max_budget_usd(self) -> float | None:
@@ -201,6 +221,7 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
         try:
             self._maybe_warn_turns(context, input_items)
             self._maybe_warn_budget(context, input_items)
+            self._maybe_warn_time(context, input_items)
         except Exception:
             logger.exception("budget/turn warning injection failed")
 
@@ -299,7 +320,76 @@ class ReportUsageHooks(RunHooks[dict[str, Any]]):
             )
         input_items.append({"role": "user", "content": content})
 
+    def _elapsed_minutes(self) -> float:
+        return max(0.0, self._clock() - self._started_at) / 60.0
+
+    def _time_limited(self) -> bool:
+        # Only unattended scans: interactive and pause-policy runs wait for a person.
+        return (
+            self._max_minutes is not None
+            and not self._interactive
+            and self._budget_policy == "stop"
+        )
+
+    def _maybe_warn_time(
+        self,
+        context: RunContextWrapper[dict[str, Any]],
+        input_items: list[TResponseInputItem],
+    ) -> None:
+        if not self._time_limited():
+            return
+        assert self._max_minutes is not None
+        elapsed = self._elapsed_minutes()
+        is_root = context.context.get("parent_id") is None
+        bands = _ROOT_TIME_WARN_BANDS if is_root else _SUBAGENT_TIME_WARN_BANDS
+        stage = _crossed_stage(elapsed / self._max_minutes, bands)
+        if stage is None:
+            return
+        remaining = max(0.0, self._max_minutes - elapsed)
+        pct = round(100 * elapsed / self._max_minutes)
+        who = (
+            "the whole scan is stopped when it is reached"
+            if is_root
+            else f"sub-agents are stopped at {round(_SUBAGENT_TIME_RESERVE * 100)}% to leave "
+            "the rest for the root agent's final report"
+        )
+        content = (
+            f"[{_urgency(stage)}] Scan time limit: {elapsed:.0f}/{self._max_minutes:.0f} minutes "
+            f"used ({pct}%), about {remaining:.0f} minute(s) left; {who}. "
+            f"{_wrapup_directive(context, stage)}"
+        )
+        input_items.append({"role": "user", "content": content})
+
+    def _check_time(self, context: RunContextWrapper[dict[str, Any]]) -> None:
+        if not self._time_limited():
+            return
+        assert self._max_minutes is not None
+        elapsed = self._elapsed_minutes()
+        if elapsed >= self._max_minutes:
+            raise BudgetExceededError(
+                f"Time limit of {self._max_minutes:.0f} minutes reached ({elapsed:.1f} used)"
+            )
+        ctx = context.context if isinstance(context.context, dict) else {}
+        if (
+            ctx.get("parent_id") is not None
+            and elapsed >= self._max_minutes * _SUBAGENT_TIME_RESERVE
+        ):
+            raise SubagentBudgetReservedError(
+                f"Sub-agent time reserve reached: {elapsed:.1f} of {self._max_minutes:.0f} minutes "
+                f"(>= {round(_SUBAGENT_TIME_RESERVE * 100)}% reserve); stopping this sub-agent so "
+                "the root agent can finish the scan."
+            )
+
     async def on_llm_end(
+        self,
+        context: RunContextWrapper[dict[str, Any]],
+        agent: Agent[dict[str, Any]],
+        response: ModelResponse,
+    ) -> None:
+        await self._on_llm_end_cost(context, agent, response)
+        self._check_time(context)
+
+    async def _on_llm_end_cost(
         self,
         context: RunContextWrapper[dict[str, Any]],
         agent: Agent[dict[str, Any]],
