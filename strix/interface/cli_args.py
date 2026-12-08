@@ -287,6 +287,19 @@ Strix Cloud:
     )
 
     parser.add_argument(
+        "--max-minutes",
+        dest="max_minutes",
+        metavar="MIN",
+        type=_positive_budget,
+        default=None,
+        help=(
+            "Wall-clock limit for the whole scan in minutes (> 0, non-interactive only). "
+            "Agents get graduated wrap-up warnings as it approaches and the scan stops "
+            "cleanly when it is reached, like --max-budget-usd."
+        ),
+    )
+
+    parser.add_argument(
         "--max-turns",
         dest="max_turns",
         metavar="N",
