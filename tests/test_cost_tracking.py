@@ -17,6 +17,7 @@ from strix.config.models import (
     _configure_litellm_compatibility,
     _install_openrouter_stream_cost_capture,
 )
+from strix.config.settings import LlmSettings
 from strix.llm import request_log
 from strix.report.state import (
     ReportState,
@@ -389,3 +390,33 @@ def test_openrouter_request_carries_agent_session_id() -> None:
             assert body()["session_id"] == session_id
     finally:
         request_log.reset_call_context(token)
+
+
+def test_openrouter_request_carries_operator_provider_policy() -> None:
+    _install_openrouter_stream_cost_capture()
+    config = ProviderConfigManager.get_provider_chat_config(
+        model="z-ai/glm-5.3", provider=LlmProviders.OPENROUTER
+    )
+    assert config is not None
+    messages: list[AllMessageValues] = [{"role": "user", "content": "hi"}]
+
+    def body(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        return config.transform_request("z-ai/glm-5.3", messages, extra or {}, {}, {})
+
+    assert "provider" not in body()
+    with patch("strix.config.models.load_settings") as settings:
+        settings.return_value.llm.openrouter_sticky_sessions = False
+        settings.return_value.llm.openrouter_provider = {"zdr": True, "data_collection": "deny"}
+        assert body()["provider"] == {"zdr": True, "data_collection": "deny"}
+        # The policy wins over a per-call value for the same key and keeps the rest.
+        mixed = body({"provider": {"data_collection": "allow", "sort": "price"}})["provider"]
+        assert mixed == {"zdr": True, "data_collection": "deny", "sort": "price"}
+        settings.return_value.llm.openrouter_provider = None
+        assert "provider" not in body()
+
+
+def test_openrouter_provider_setting_parses_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STRIX_OPENROUTER_PROVIDER", '{"zdr": true, "data_collection": "deny"}')
+    assert LlmSettings().openrouter_provider == {"zdr": True, "data_collection": "deny"}
+    monkeypatch.delenv("STRIX_OPENROUTER_PROVIDER")
+    assert LlmSettings().openrouter_provider is None
