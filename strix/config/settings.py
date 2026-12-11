@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -71,6 +71,13 @@ class LlmSettings(BaseSettings):
     openrouter_sticky_sessions: bool = Field(
         default=False,
         alias="STRIX_OPENROUTER_STICKY_SESSIONS",
+    )
+    # OpenRouter provider routing applied to every OpenRouter call, as JSON, e.g.
+    # '{"zdr": true, "data_collection": "deny"}'. It is a floor set by the operator:
+    # it overrides any per-call value for the same keys.
+    openrouter_provider: dict[str, Any] | None = Field(
+        default=None,
+        alias="STRIX_OPENROUTER_PROVIDER",
     )
     disable_streaming: bool = Field(
         default=False,

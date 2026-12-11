@@ -775,12 +775,17 @@ def _install_openrouter_stream_cost_capture() -> None:
 
         def transform_request(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
             # Pin each agent's calls to one upstream provider so its prompt cache
-            # survives between turns.
+            # survives between turns, and apply the operator's provider policy.
             body = super().transform_request(*args, **kwargs)
             agent_id = request_log.current_call_context().agent_id
             if agent_id and load_settings().llm.openrouter_sticky_sessions:
                 session_id = _OPENROUTER_SESSION_IDS.setdefault(agent_id, str(uuid.uuid4()))
                 body.setdefault("session_id", session_id)
+            provider = load_settings().llm.openrouter_provider
+            if isinstance(provider, dict) and provider:
+                # Operator routing policy (e.g. zero data retention): it wins over
+                # any per-call value, because it is a privacy floor, not a hint.
+                body["provider"] = {**(body.get("provider") or {}), **provider}
             return body
 
     # LiteLLM's provider-config factory reads litellm.OpenrouterConfig at call
